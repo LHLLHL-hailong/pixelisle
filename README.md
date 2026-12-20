@@ -2,8 +2,6 @@
 
 > 云图库 & 多人实时协同编辑平台
 
-🌐 **在线演示：[lhllhl.cn](https://lhllhl.cn)**
-
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-2.7.6-brightgreen?logo=springboot)](https://spring.io/projects/spring-boot)
 [![Java](https://img.shields.io/badge/Java-8%2B-orange?logo=openjdk)](https://openjdk.org/)
 [![MySQL](https://img.shields.io/badge/MySQL-8.0-blue?logo=mysql)](https://www.mysql.com/)
