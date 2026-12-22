@@ -141,7 +141,7 @@ public class PictureServiceImpl extends ServiceImpl<PictureMapper, Picture>
     public PictureVo uploadPicture(Object inputSource, PictureUploadRequest pictureUploadRequest, User loginUser) {
 
 
-        //TODO:如果说用户想要删除图片的话添加到一半就退出需不需要删除对象存储
+
         if(loginUser == null){
             throw new BusinessException(ErrorCode.NO_AUTH_ERROR);
         }

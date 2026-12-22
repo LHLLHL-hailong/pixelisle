@@ -28,8 +28,10 @@ public class PictureShardingAlgorithm implements StandardShardingAlgorithm<Long>
     }
 
     @Override
-    public Collection<String> doSharding(Collection<String> collection, RangeShardingValue<Long> rangeShardingValue) {
-        return new ArrayList<>();
+    public Collection<String> doSharding(
+            Collection<String> availableTargetNames,
+            RangeShardingValue<Long> rangeShardingValue) {
+        return new ArrayList<>(availableTargetNames);
     }
 
     @Override

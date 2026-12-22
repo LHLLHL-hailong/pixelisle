@@ -13,6 +13,7 @@ import cn.lhllhl.pixelisle.model.enums.NotificationStatusEnum;
 import cn.lhllhl.pixelisle.model.enums.NotificationTypeEnum;
 import cn.lhllhl.pixelisle.model.enums.SpaceRoleEnum;
 import cn.lhllhl.pixelisle.model.enums.SpaceTypeEnum;
+import cn.lhllhl.pixelisle.model.enums.UserRoleEnum;
 import cn.lhllhl.pixelisle.service.NotificationService;
 import cn.lhllhl.pixelisle.service.SpaceService;
 import cn.lhllhl.pixelisle.service.SpaceUserService;
@@ -181,42 +182,31 @@ public class NotificationServiceImpl extends ServiceImpl<NotificationMapper, Not
     }
 
     @Override
-    public void contactAdmin(User sender, Long spaceId, String content) {
+    public void contactAdmin(User sender, String content) {
         ThrowUtils.throwIf(sender == null, ErrorCode.NOT_LOGIN_ERROR);
         ThrowUtils.throwIf(StrUtil.isBlank(content), ErrorCode.PARAMS_ERROR, "留言内容不能为空");
 
-        // 查找空间的所有管理员
-        List<SpaceUser> admins = spaceUserService.list(new QueryWrapper<SpaceUser>()
-                .eq(spaceId != null, "spaceId", spaceId)
-                .eq("spaceRole", SpaceRoleEnum.ADMIN.getValue()));
-
-        if (admins.isEmpty()) {
-            // fallback：发给系统管理员
-            List<User> adminUsers = userService.list(new QueryWrapper<User>()
-                    .eq("userRole", "admin"));
-            for (User admin : adminUsers) {
-                createContactNotification(sender.getId(), admin.getId(), spaceId, content);
-            }
-            return;
-        }
-
-        for (SpaceUser admin : admins) {
-            createContactNotification(sender.getId(), admin.getUserId(), spaceId, content);
+        List<User> admins = userService.lambdaQuery()
+                .select(User::getId)
+                .eq(User::getUserRole, UserRoleEnum.ADMIN.getValue())
+                .list();
+        ThrowUtils.throwIf(admins.isEmpty(), ErrorCode.OPERATION_ERROR, "暂无可接收留言的系统管理员");
+        for (User admin : admins) {
+            createContactNotification(sender.getId(), admin.getId(), content);
         }
     }
 
-    private void createContactNotification(Long senderId, Long receiverId, Long spaceId, String content) {
+    private void createContactNotification(Long senderId, Long receiverId, String content) {
         Notification notification = new Notification();
         notification.setType(NotificationTypeEnum.CONTACT_ADMIN.getValue());
         notification.setSenderId(senderId);
         notification.setReceiverId(receiverId);
-        notification.setSpaceId(spaceId);
         notification.setContent(content);
         notification.setStatus(NotificationStatusEnum.UNREAD.getValue());
         notification.setIsRead(0);
         notification.setCreateTime(new Date());
         notification.setUpdateTime(new Date());
-        this.save(notification);
+        ThrowUtils.throwIf(!this.save(notification), ErrorCode.OPERATION_ERROR, "留言发送失败");
     }
 
     private void notifySender(Long receiverId, Long spaceId, String type, String content, String status) {

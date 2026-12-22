@@ -39,30 +39,47 @@ public class PictureEditEventWorkHandler implements WorkHandler<PictureEditEvent
         User user = event.getUser();
         Long pictureId = event.getPictureId();
 
-        String type = req.getType();
-        PictureEditMessageTypeEnum msgType = PictureEditMessageTypeEnum.valueOf(type);
+        if (event.isDisconnect()) {
+            pictureEditHandler.handleDisconnect(session, user, pictureId);
+            return;
+        }
 
+        PictureEditMessageTypeEnum msgType = PictureEditMessageTypeEnum.valueOf(req.getType());
+        String token = pictureEditHandler.getEditToken(session);
         switch (msgType) {
             case ENTER_EDIT:
-                pictureEditHandler.handleEnterEditMessage(req, session, user, pictureId);
-                break;
-            case EDIT_ACTION:
-                pictureEditHandler.handleEditActionMessage(req, session, user, pictureId);
-                break;
+                pictureEditHandler.handleEnterEditMessage(session, user, pictureId);
+                return;
             case EXIT_EDIT:
-                pictureEditHandler.handleExitEditMessage(req, session, user, pictureId);
-                break;
+                pictureEditHandler.handleExitEditMessage(session, user, pictureId);
+                return;
+            case PING:
+                // 旁观者也能收到 PONG，但不会给编辑者续期。
+                if (token != null && !pictureEditStateService.heartbeat(pictureId, token)) {
+                    pictureEditHandler.rejectEdit(session, "编辑权已失效，请重新进入编辑");
+                }
+                sendToSession(session, buildResponse(PictureEditMessageTypeEnum.PONG, user, "pong"));
+                return;
 
-            // ── 协同编辑操作：广播 + 更新快照 ──
+            // 快照修改在 Redis 内校验令牌，只有写入成功才广播。
             case OBJECT_MODIFIED:
             case OBJECT_ADDED:
             case OBJECT_REMOVED:
             case CROP_CHANGE:
-                broadcastToPicture(pictureId, session, user, msgType, req);
-                updateSnapshot(pictureId, type, req);
+                if (pictureEditStateService.updateSnapshotIfOwner(pictureId, token, req)) {
+                    broadcastToPicture(pictureId, session, user, msgType, req);
+                    return;
+                }
+                break;
+            case SAVE_IMAGE:
+                if (pictureEditStateService.deleteSnapshotIfOwner(pictureId, token)) {
+                    pictureEditHandler.handleSaveImageMessage(req, user, pictureId);
+                    return;
+                }
                 break;
 
-            // ── 纯广播（不改变画布状态）──
+            // 纯广播也要核对当前连接是否持锁。
+            case EDIT_ACTION:
             case OBJECT_MOVING:
             case OBJECT_SCALING:
             case OBJECT_ROTATING:
@@ -70,30 +87,24 @@ public class PictureEditEventWorkHandler implements WorkHandler<PictureEditEvent
             case CANVAS_PAN:
             case OBJECT_SELECTED:
             case OBJECT_DESELECTED:
-                broadcastToPicture(pictureId, session, user, msgType, req);
-                break;
-
-            // ── 保存图片 ──
-            case SAVE_IMAGE:
-                handleSaveImage(req, session, user, pictureId);
-                break;
-
-            // ── 心跳 ──
-            case PING:
-                pictureEditStateService.heartbeat(pictureId);
-                sendToSession(session, buildResponse(PictureEditMessageTypeEnum.PONG, user, "pong"));
+                if (pictureEditStateService.isLockOwner(pictureId, token)) {
+                    if (msgType == PictureEditMessageTypeEnum.EDIT_ACTION) {
+                        pictureEditHandler.handleEditActionMessage(req, session, user, pictureId);
+                    } else {
+                        broadcastToPicture(pictureId, session, user, msgType, req);
+                    }
+                    return;
+                }
                 break;
 
             default:
-                PictureEditResponseMessage err = new PictureEditResponseMessage();
-                err.setType(PictureEditMessageTypeEnum.ERROR.getValue());
-                err.setMessage("消息类型错误");
-                err.setUser(userService.getUserVO(user));
-                session.sendMessage(new TextMessage(JSONUtil.toJsonStr(err)));
+                sendToSession(session, buildResponse(PictureEditMessageTypeEnum.ERROR, user, "消息类型错误"));
+                return;
         }
+        pictureEditHandler.rejectEdit(session, "当前连接没有编辑权，请重新进入编辑");
     }
 
-    /** 广播 + 更新服务端快照 */
+    /** 广播给同图的其他连接 */
     private void broadcastToPicture(Long pictureId, WebSocketSession excludeSession,
                                      User user, PictureEditMessageTypeEnum type,
                                      PictureEditRequestMessage req) throws Exception {
@@ -108,23 +119,6 @@ public class PictureEditEventWorkHandler implements WorkHandler<PictureEditEvent
         res.setUser(userService.getUserVO(user));
 
         pictureEditHandler.broadcastToPictureExclude(pictureId, res, excludeSession);
-    }
-
-    /** 更新服务端快照（try-catch 保护，不影响协同） */
-    private void updateSnapshot(Long pictureId, String type, PictureEditRequestMessage req) {
-        try {
-            pictureEditStateService.updateSnapshot(
-                    pictureId, type, req.getEditAction(),
-                    req.getTargetId(), req.getObjectJSON(), req.getCropParams());
-        } catch (Exception e) {
-            log.error("[Disruptor] updateSnapshot failed for pictureId={} type={}", pictureId, type, e);
-        }
-    }
-
-    /** 处理保存请求 */
-    private void handleSaveImage(PictureEditRequestMessage req, WebSocketSession session,
-                                  User user, Long pictureId) throws Exception {
-        pictureEditHandler.handleSaveImageMessage(req, session, user, pictureId);
     }
 
     private void sendToSession(WebSocketSession session, PictureEditResponseMessage res) {

@@ -76,7 +76,7 @@ public class StpInterfaceImpl implements StpInterface {
         // 如果所有字段都为空，表示查询公共图库，可以通过
         if (isAllFieldsNull(authContext)) {
 
-            //fixme:这里可能画蛇添足
+
             List<String> cans=new ArrayList<>();
             cans.add(SpaceUserPermissionConstant.PICTURE_VIEW);
             cans.add(SpaceUserPermissionConstant.PICTURE_UPLOAD);
@@ -120,7 +120,7 @@ public class StpInterfaceImpl implements StpInterface {
             Long pictureId = authContext.getPictureId();
             // 图片 id 也没有，则默认通过权限校验
             if (pictureId == null) {
-                //fixme:这里可能画蛇添足
+
                 List<String> cans=new ArrayList<>();
                 cans.add(SpaceUserPermissionConstant.PICTURE_VIEW);
                 cans.add(SpaceUserPermissionConstant.PICTURE_UPLOAD);

@@ -31,4 +31,7 @@ public class PictureEditEvent {
      */
     private Long pictureId;
 
+    /** 只由服务端产生，和此前的编辑消息按序消费。 */
+    private boolean disconnect;
+
 }

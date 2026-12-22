@@ -3,16 +3,18 @@ package cn.lhllhl.pixelisle.management.webscoket;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import cn.lhllhl.pixelisle.management.webscoket.model.PictureEditRequestMessage;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.Cursor;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.data.redis.core.ScanOptions;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 
 import javax.annotation.Resource;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -24,7 +26,17 @@ public class PictureEditStateService {
 
     private static final String KEY_PREFIX_SNAP = "ws:snap:";
     private static final String KEY_PREFIX_LOCK = "ws:lock:";
-    private static final long TTL_SECONDS = 3600; // 1小时
+    private static final int SNAPSHOT_TTL_SECONDS = 3600;
+    private static final int LOCK_TTL_SECONDS = 300;
+
+    private static final RedisScript<Long> RELEASE_LOCK = loadScript("release-lock.lua");
+    private static final RedisScript<Long> RENEW_LOCK = loadScript("renew-lock.lua");
+    private static final RedisScript<Long> WRITE_SNAPSHOT = loadScript("write-snapshot.lua");
+    private static final RedisScript<Long> DELETE_SNAPSHOT = loadScript("delete-snapshot.lua");
+
+    private static RedisScript<Long> loadScript(String filename) {
+        return RedisScript.of(new ClassPathResource("lua/picture-edit/" + filename), Long.class);
+    }
 
     @Resource
     private RedisTemplate<String, Object> redisTemplate;
@@ -34,45 +46,42 @@ public class PictureEditStateService {
     /**
      * 根据编辑消息更新服务端画布快照。同 key 覆盖写，天然替代压缩。
      */
-    public void updateSnapshot(Long pictureId, String type, String editAction,
-                               String targetId, String objectJSON,
-                               Map<String, Object> cropParams) {
-        String key = KEY_PREFIX_SNAP + pictureId;
-        try {
-            // 1. 取当前快照（不存在则初始化空快照）
-            Object existing = redisTemplate.opsForValue().get(key);
-            JSONObject snap = existing != null
-                    ? JSONUtil.parseObj(existing.toString())
-                    : newSnapshot();
-
-            // 2. 根据消息类型更新对应字段
-            switch (type) {
-                case "OBJECT_ADDED":
-                    addObject(snap, targetId, objectJSON);
-                    break;
-                case "OBJECT_MODIFIED":
-                    if ("APPLY_FILTER".equals(editAction)) {
-                        applyFilter(snap, targetId, objectJSON);
-                    } else {
-                        updateObject(snap, targetId, objectJSON);
-                    }
-                    break;
-                case "OBJECT_REMOVED":
-                    removeObject(snap, targetId);
-                    break;
-                case "CROP_CHANGE":
-                    updateCrop(snap, cropParams);
-                    break;
-                default:
-                    break; // ENTER_EDIT / EXIT_EDIT / PING 等不改变快照
-            }
-
-            // 3. 写回 Redis
-            redisTemplate.opsForValue().set(key, snap.toString(), TTL_SECONDS, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            log.error("[Snapshot] updateSnapshot failed for picture {} type={} targetId={}",
-                    pictureId, type, targetId, e);
+    public boolean updateSnapshotIfOwner(Long pictureId, String token, PictureEditRequestMessage req) {
+        if (token == null) return false;
+        String snapshotKey = KEY_PREFIX_SNAP + pictureId;
+        Object existing = redisTemplate.opsForValue().get(snapshotKey);
+        JSONObject snap = existing != null ? JSONUtil.parseObj(existing.toString()) : newSnapshot();
+        String targetId = req.getTargetId();
+        String objectJSON = req.getObjectJSON();
+        switch (req.getType()) {
+            case "OBJECT_ADDED":
+                addObject(snap, targetId, objectJSON);
+                break;
+            case "OBJECT_MODIFIED":
+                if ("APPLY_FILTER".equals(req.getEditAction())) {
+                    applyFilter(snap, targetId, objectJSON);
+                } else {
+                    updateObject(snap, targetId, objectJSON);
+                }
+                break;
+            case "OBJECT_REMOVED":
+                removeObject(snap, targetId);
+                break;
+            case "CROP_CHANGE":
+                updateCrop(snap, req.getCropParams());
+                break;
+            default:
+                return false;
         }
+        // 构造快照时锁可能已过期，写回时必须仍持有本次授权。
+        Long result = redisTemplate.execute(
+                WRITE_SNAPSHOT,
+                Arrays.asList(KEY_PREFIX_LOCK + pictureId, snapshotKey),
+                token,
+                snap.toString(),
+                SNAPSHOT_TTL_SECONDS
+        );
+        return Long.valueOf(1).equals(result);
     }
 
     /**
@@ -92,14 +101,14 @@ public class PictureEditStateService {
     /**
      * 删除快照（保存图片后清空，新图片重新开始）
      */
-    public void deleteSnapshot(Long pictureId) {
-        try {
-            String key = KEY_PREFIX_SNAP + pictureId;
-            redisTemplate.delete(key);
-            log.info("[Snapshot] Deleted for picture {}", pictureId);
-        } catch (Exception e) {
-            log.error("[Snapshot] deleteSnapshot failed for picture {}", pictureId, e);
-        }
+    public boolean deleteSnapshotIfOwner(Long pictureId, String token) {
+        if (token == null) return false;
+        Long result = redisTemplate.execute(
+                DELETE_SNAPSHOT,
+                Arrays.asList(KEY_PREFIX_LOCK + pictureId, KEY_PREFIX_SNAP + pictureId),
+                token
+        );
+        return Long.valueOf(1).equals(result);
     }
 
     // ── 快照字段更新 ──
@@ -166,59 +175,38 @@ public class PictureEditStateService {
         }
     }
 
-    // ═══════════ 编辑锁（不变） ═══════════
+    // ═══════════ 编辑锁 ═══════════
 
-    public boolean acquireLock(Long pictureId, Long userId) {
-        String key = KEY_PREFIX_LOCK + pictureId;
-        Boolean ok = redisTemplate.opsForValue()
-                .setIfAbsent(key, userId.toString(), TTL_SECONDS, TimeUnit.SECONDS);
-        return Boolean.TRUE.equals(ok);
+    /** 每次成功获取都产生新令牌，同账号的其他连接也不能使用这把锁。 */
+    public String acquireLock(Long pictureId, Long userId) {
+        String token = userId + ":" + UUID.randomUUID();
+        Boolean acquired = redisTemplate.opsForValue().setIfAbsent(
+                KEY_PREFIX_LOCK + pictureId, token, LOCK_TTL_SECONDS, TimeUnit.SECONDS);
+        return Boolean.TRUE.equals(acquired) ? token : null;
     }
 
-    public void releaseLock(Long pictureId) {
-        String key = KEY_PREFIX_LOCK + pictureId;
-        redisTemplate.delete(key);
+    public boolean releaseLock(Long pictureId, String token) {
+        if (token == null) return false;
+        Long result = redisTemplate.execute(
+                RELEASE_LOCK,
+                Collections.singletonList(KEY_PREFIX_LOCK + pictureId),
+                token
+        );
+        return Long.valueOf(1).equals(result);
     }
 
-    public Long getLockOwner(Long pictureId) {
-        String key = KEY_PREFIX_LOCK + pictureId;
-        Object val = redisTemplate.opsForValue().get(key);
-        if (val == null) return null;
-        try {
-            return Long.valueOf(val.toString());
-        } catch (NumberFormatException e) {
-            log.warn("Invalid lock value for picture {}: {}", pictureId, val);
-            return null;
-        }
+    public boolean isLockOwner(Long pictureId, String token) {
+        return token != null && token.equals(redisTemplate.opsForValue().get(KEY_PREFIX_LOCK + pictureId));
     }
 
-    public void heartbeat(Long pictureId) {
-        String key = KEY_PREFIX_LOCK + pictureId;
-        redisTemplate.expire(key, 300, TimeUnit.SECONDS);
-    }
-
-    public void clearAllLocks() {
-        try {
-            redisTemplate.execute((org.springframework.data.redis.core.RedisCallback<Void>) connection -> {
-                try (Cursor<byte[]> cursor = connection.scan(
-                        ScanOptions.scanOptions().match(KEY_PREFIX_LOCK + "*").count(200).build())) {
-                    List<byte[]> batch = new ArrayList<>();
-                    while (cursor.hasNext()) {
-                        batch.add(cursor.next());
-                        if (batch.size() >= 200) {
-                            connection.del(batch.toArray(new byte[0][]));
-                            batch.clear();
-                        }
-                    }
-                    if (!batch.isEmpty()) {
-                        connection.del(batch.toArray(new byte[0][]));
-                    }
-                }
-                return null;
-            });
-            log.info("Cleared edit locks on startup (SCAN)");
-        } catch (Exception e) {
-            log.warn("Failed to clear locks on startup", e);
-        }
+    public boolean heartbeat(Long pictureId, String token) {
+        if (token == null) return false;
+        Long result = redisTemplate.execute(
+                RENEW_LOCK,
+                Collections.singletonList(KEY_PREFIX_LOCK + pictureId),
+                token,
+                LOCK_TTL_SECONDS
+        );
+        return Long.valueOf(1).equals(result);
     }
 }

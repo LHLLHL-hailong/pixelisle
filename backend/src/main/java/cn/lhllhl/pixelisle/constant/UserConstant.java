@@ -18,7 +18,7 @@ public interface UserConstant {
 
 
     /**
-     * 管理员角色
+     * vip角色
      */
     String VIP_ROLE = "vip";
 

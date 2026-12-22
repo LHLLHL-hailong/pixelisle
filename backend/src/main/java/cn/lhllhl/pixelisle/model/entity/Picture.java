@@ -123,6 +123,7 @@ public class Picture implements Serializable {
     /**
      * 绌洪棿 id锛堜负绌鸿〃绀哄叕鍏辩┖闂达級
      */
+    @TableField(fill = FieldFill.INSERT)
     private Long spaceId;
 
     /**

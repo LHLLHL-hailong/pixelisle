@@ -3,7 +3,7 @@
 > 云图库 & 多人实时协同编辑平台
 
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-2.7.6-brightgreen?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Java](https://img.shields.io/badge/Java-8%2B-orange?logo=openjdk)](https://openjdk.org/)
+[![JDK](https://img.shields.io/badge/JDK-17-orange?logo=openjdk)](https://openjdk.org/)
 [![MySQL](https://img.shields.io/badge/MySQL-8.0-blue?logo=mysql)](https://www.mysql.com/)
 [![Redis](https://img.shields.io/badge/Redis-7.0-red?logo=redis)](https://redis.io/)
 [![WebSocket](https://img.shields.io/badge/WebSocket-Real--time-purple)](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket)
@@ -38,17 +38,15 @@
 
 > **左：用户 A 编辑中** ｜ **右：用户 B 实时收到同步更新（WebSocket 推送）**
 
-- **WebSocket 长连接** — 同一图片的编辑用户进入同一个 WebSocket 房间
-- **编辑锁** — 基于 Redis SETNX 的分布式锁，同一时刻仅一人可编辑
-- **操作广播** — 对象增删改移、裁剪、滤镜、缩放平移等全部实时同步给房间内所有用户
-- **状态快照** — 服务端维护完整画布状态 JSON，新加入用户一键同步当前进度
-- **远程指示器** — 可看到其他用户的选中框/光标位置（类似 Figma）
-- **LMAX Disruptor** — 高吞吐环形缓冲队列处理编辑事件，支撑高并发广播
+- **团队协作** — 有图片编辑权限的成员可同时查看同一张图。服务端按 WebSocket 连接授予编辑权，同一账号的两个标签页也需要分别申请。
+- **画布同步** — 画笔在抬笔时发送整条路径，标注在移动结束后同步位置，裁剪框在拖动和缩放过程中持续同步。滚轮缩放和画布平移只改变本地视图。
+- **断线恢复** — 新连接可从 Redis 恢复尚未过期的标注、裁剪框和滤镜。主图旋转和工具栏缩放只通知当时在线的其他连接。
+- **保存与退出** — 浏览器通过 HTTP 上传成品，再发出保存通知。Disruptor 按入队顺序处理保存和断连，避免关窗时过早释放编辑锁。
 
 ### 通知系统
 
 - 团队邀请（发送 / 接受 / 拒绝）
-- 联系管理员（多轮回复）
+- 给系统管理员留言并接收回复。留言发给所有系统管理员，提交时只需填写内容。
 - 轮询未读计数 + 页面标题闪烁提醒
 
 ### AI 能力
@@ -86,9 +84,9 @@ graph TB
 
     subgraph REST["📡 REST API 主流程"]
         direction TB
-        D1["Controller 层 · 8 个模块<br/>Picture · Space · User · Notification · Analyze"]
+        D1["REST 控制器<br/>Picture · Space · SpaceUser · User · Notification · SpaceAnalyze"]
         D2["Service 业务服务层<br/>上传管道 · 颜色搜索 · 批量导入 · 审核流"]
-        D3["三级缓存查询链<br/>① Caffeine 本地 (5min)<br/>② Redis 分布式 (5~10min)<br/>③ MySQL"]
+        D3["三级缓存查询链<br/>① Caffeine 本地 (180–239 秒)<br/>② Redis 分布式 (5–9 分钟)<br/>③ MySQL"]
         D1 --> D2 --> D3
     end
 
@@ -99,13 +97,13 @@ graph TB
         direction TB
         E1["PictureEditHandler<br/>房间模型 · 连接生命周期"]
         E2["LMAX Disruptor<br/>RingBuffer 256×1024"]
-        E3["WorkerPool 事件消费<br/>22 种消息类型 · 操作广播"]
-        E4["编辑状态服务<br/>Redis 分布式编辑锁 · Canvas JSON 快照"]
+        E3["单个工作消费者<br/>处理编辑消息与断连事件"]
+        E4["Redis + Lua<br/>校验连接令牌 · 维护编辑锁和快照"]
         E1 --> E2 --> E3 --> E4
     end
 
     B -.WebSocket 长连接.-> E1
-    E3 -.广播给房间内其他客户端.-> E1
+    E3 -.校验通过后通知同图连接.-> E1
 
     subgraph DATA["🗄️ 数据存储"]
         F1[("MySQL 8.0<br/>ShardingSphere 动态分表<br/>旗舰空间 → picture_{id}")]
@@ -133,20 +131,27 @@ graph TB
 ### 1. 实时协同编辑
 
 ```
-用户 A 编辑 → WebSocket 消息 → Disruptor RingBuffer
-                                    ↓
-                              WorkerPool 消费
-                                    ↓
-                        广播给房间内所有其他用户（用户 B、C…）
-                                    ↓
-                        更新 Redis Canvas 快照（新加入者同步用）
+用户 A 画完一笔 → OBJECT_ADDED → Disruptor → 工作消费者
+                                          ↓
+                              读取快照并组装新的画布 JSON
+                                          ↓
+                              Lua 校验令牌并写入 Redis
+                                          ↓
+                              写入成功后广播给同图其他连接
 ```
 
-- **22 种消息类型**：从进入/退出编辑、对象 CRUD、裁剪滤镜，到心跳 PING/PONG
-- **分布式编辑锁**：`SET picture_edit_lock:{pictureId} userId NX EX 3600`，保证同一时间仅一人可编辑
-- **相对坐标协议**：所有位置信息使用相对坐标（`relLeft` / `relTop` / `relWidth` / `relHeight`），适配不同客户端视口大小
-- **新用户状态同步**：`SYNC_START → SYNC_HISTORY（全量快照）→ SYNC_END` 三步握手，新加入用户秒级追齐
-- **启动清理**：应用启动时自动清除残留的编辑锁，防止脏数据
+连接入口为 `/api/ws/picture/edit?pictureId=…`。握手时检查登录状态和图片编辑权限。进入房间后，客户端另发 `ENTER_EDIT` 申请编辑权。
+
+| 阶段 | 服务端行为 |
+|------|-----------|
+| 申请 | 用 `SET NX` 为 `ws:lock:<pictureId>` 写入本次授权的 `userId:UUID` 令牌，有效期 300 秒。申请冲突时只向申请方返回错误。 |
+| 心跳 | 客户端每 60 秒发送 `PING`。旁观者也能收到 `PONG`，只有持锁连接能将锁的有效期重设为 300 秒。 |
+| 编辑 | 对象增删改及裁剪先更新 `ws:snap:<pictureId>`，成功后再广播。快照从最后一次写入起保留 3600 秒。纯广播操作也会检查持锁令牌。 |
+| 加入或重连 | 有快照时依次发送 `SYNC_START → SYNC_HISTORY → SYNC_END`，其中 `SYNC_HISTORY` 携带一份快照。无快照时同步阶段只发 `SYNC_END`。 |
+| 保存 | `POST /api/picture/upload` 成功后，前端用 `SAVE_IMAGE` 发送新地址。服务端校验令牌、清理快照，再广播 `SAVE_COMPLETE`。 |
+| 退出或断连 | 退出编辑或处理断连事件时按令牌释放锁。进程异常退出后由锁自身过期，应用启动时不再批量清锁。 |
+
+[四个 Lua 脚本](./backend/src/main/resources/lua/picture-edit/)分别将令牌校验与续期、释放、写快照、删快照合并执行。Java 负责读取和组装快照。连接集合保存在当前 JVM，多实例部署时应将同一图片的连接路由到同一实例。详见[后端配置和协同编辑测试](./backend/README.md)。
 
 ### 2. 动态分表（ShardingSphere）
 
@@ -157,7 +162,7 @@ public 图片 → picture 表
 ...
 ```
 
-- 基于 `spaceId` 的自定义分片算法
+- 使用 `spaceId` 精确路由，找不到对应分表时回到主表。范围查询会返回所有候选表。
 - 运行时动态更新 `actual-data-nodes`，无需重启
 
 ### 3. JSON 驱动的 RBAC
@@ -165,7 +170,7 @@ public 图片 → picture 表
 ```json
 {
   "viewer":  ["picture:view"],
-  "editor":  ["picture:view", "picture:upload", "picture:edit"],
+  "editor":  ["picture:view", "picture:upload", "picture:edit", "picture:delete"],
   "admin":   ["picture:view", "picture:upload", "picture:edit",
               "picture:delete", "spaceUser:manage"]
 }
@@ -179,9 +184,9 @@ public 图片 → picture 表
 ```
 用户上传 → 格式校验（jpeg/png/webp/bmp，≤15MB）
           → 上传到 COS
-          → COS 万象：WebP 转换 + 压缩（质量 80%）
+          → COS 万象执行 WebP 转换
           → 若 > 20KB：生成 512×512 缩略图
-          → 删除原始文件
+          → 处理结果列表非空时删除原始文件
           → 提取元数据（宽/高/比例/格式/主色调）
           → 设置 30 天浏览器缓存
           → 持久化到数据库
@@ -192,8 +197,8 @@ public 图片 → picture 表
 | 层级 | 技术 | TTL | 用途 |
 |------|------|-----|------|
 | 浏览器 | Cache-Control | 30 天 | 已处理图片 |
-| 本地 | Caffeine | 5 分钟 | 图片列表 + 空间分析 |
-| 分布式 | Redis | 5~10 分钟（随机防雪崩） | 图片列表 + 空间分析，跨实例共享 |
+| 本地 | Caffeine | 每次写入随机设置 180–239 秒 | 图片列表 + 空间分析 |
+| 分布式 | Redis | 随机设置 5–9 分钟 | 图片列表 + 空间分析，跨实例共享 |
 
 **缓存失效**：私有/团队空间的写操作后通过 SCAN 分批清除匹配的 Redis key + Caffeine key。公共图库不手动清，依赖 TTL 自然过期。
 
@@ -222,7 +227,7 @@ public 图片 → picture 表
 | 层级 | 技术 | 说明 |
 |------|------|------|
 | **框架** | Spring Boot 2.7.6 | 后端主应用框架 |
-| **语言** | Java 8 | JDK 版本 |
+| **语言** | Java | 推荐 JDK 17，Maven 编译目标为 Java 9 |
 | **ORM** | MyBatis-Plus 3.5.9 | 数据库操作 + 代码生成 |
 | **数据库** | MySQL 8.0 | 主数据存储 |
 | **分库分表** | ShardingSphere-JDBC 5.2.0 | 动态分表策略 |
@@ -247,7 +252,7 @@ pixelisle/
 │   │   └── schema.sql                      # 数据库建表脚本
 │   ├── src/main/java/.../pixelisle/
 │   │   ├── PixelIsleApplication.java       # 启动入口
-│   │   ├── controller/                     # REST 控制器（8 个模块）
+│   │   ├── controller/                     # REST 控制器
 │   │   ├── service/                        # 业务逻辑
 │   │   ├── management/
 │   │   │   ├── auth/                       # 空间 RBAC 鉴权
@@ -260,6 +265,7 @@ pixelisle/
 │   │   └── utis/                           # 工具类
 │   ├── src/main/resources/
 │   │   ├── application.yml                 # 主配置
+│   │   ├── lua/picture-edit/               # 编辑锁与快照脚本
 │   │   └── biz/spaceUserAuthConfig.json    # RBAC 权限配置
 │   └── pom.xml
 ├── frontend/                               # Vue 3 前端
@@ -281,24 +287,19 @@ pixelisle/
 
 | 组件 | 版本 | 用途 |
 |------|------|------|
-| JDK | 8+ | 编译运行 |
-| Maven | 3.6+ | 构建 |
+| JDK | 推荐 17 | 编译运行，目标字节码为 Java 9 |
+| Maven | 推荐 3.9.9 | 构建及运行 JUnit 5 测试 |
 | Node.js | 18+ | 前端构建 |
 | MySQL | 8.0 | 数据存储 |
 | Redis | 7.0 | 缓存 / Session / 协同编辑锁 |
 
 ### 后端
 
+先按[后端运行说明](./backend/README.md)核对数据库表结构并配置 `application-local.yml`。该文件由开发者在本机创建，不随仓库发布。
+
 ```bash
 cd backend
-
-# 创建数据库（首次）
-mysql -u root -p < database/schema.sql
-
-# 修改 src/main/resources/application.yml 中的数据库/Redis 连接信息
-
-# 启动
-mvn spring-boot:run -Dspring-boot.run.profiles=local
+mvn spring-boot:run "-Dspring-boot.run.profiles=local"
 
 # API 文档 → http://localhost:8123/api/doc.html
 ```

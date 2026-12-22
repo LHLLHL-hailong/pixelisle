@@ -26,9 +26,8 @@ import { ref } from 'vue'
 import { message } from 'ant-design-vue'
 import { contactAdminUsingPost } from '@/api/notificationController'
 
-const props = defineProps<{
+defineProps<{
   visible: boolean
-  spaceId?: number
 }>()
 const emit = defineEmits(['close', 'done'])
 
@@ -42,10 +41,7 @@ const handleSend = async () => {
   }
   sending.value = true
   try {
-    const res = await contactAdminUsingPost({
-      spaceId: props.spaceId,
-      content: content.value,
-    })
+    const res = await contactAdminUsingPost({ content: content.value })
     if (res.data.code === 0) {
       message.success('留言已发送，管理员会尽快回复')
       content.value = ''

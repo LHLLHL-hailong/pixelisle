@@ -88,15 +88,15 @@ public class NotificationController {
     }
 
     /**
-     * 联系管理员
+     * 联系系统管理员
      */
     @PostMapping("/contactAdmin")
-    @ApiOperation("联系管理员留言")
+    @ApiOperation("给系统管理员留言")
     public BaseResponse<Boolean> contactAdmin(@RequestBody ContactAdminRequest request,
                                                HttpServletRequest httpRequest) {
         ThrowUtils.throwIf(request == null, ErrorCode.PARAMS_ERROR);
         User loginUser = userService.getLoginUser(httpRequest);
-        notificationService.contactAdmin(loginUser, request.getSpaceId(), request.getContent());
+        notificationService.contactAdmin(loginUser, request.getContent());
         return ResultUtils.success(true);
     }
 

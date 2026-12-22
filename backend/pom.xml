@@ -8,7 +8,7 @@
     <name>pixelisle-backend</name>
     <description>像素屿（Pixel Isle）后端服务</description>
     <properties>
-        <java.version>1.8</java.version>
+        <java.version>1.9</java.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <spring-boot.version>2.7.6</spring-boot.version>

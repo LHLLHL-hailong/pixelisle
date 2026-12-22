@@ -19,6 +19,7 @@ import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
 
 import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpSession;
 
 
 /**
@@ -56,11 +57,11 @@ public class userServiceImpl extends ServiceImpl<userMapper, User>
         QueryWrapper<User> userAccount1 = new QueryWrapper<User>().eq("userAccount", userAccount);
 
         long count = this.count(userAccount1);
-
+        //2. 查询是否存在
         if (count > 0) {
             throw new BusinessException(ErrorCode.OPERATION_ERROR);
         }
-        //2. 查询是否存在
+
         //3. 进行密码的加密
         String newPass = md5Utils.get(userPassword);
 
@@ -128,17 +129,17 @@ public class userServiceImpl extends ServiceImpl<userMapper, User>
 
     @Override
     public boolean userLogout(HttpServletRequest request) {
-        Object attribute = request.getSession().getAttribute(UserConstant.USER_LOGIN_STATE);
+        HttpSession session = request.getSession(false);
 
+        // 注销当前客户端的 Sa-Token 登录状态
+        StpKit.SPACE.logout();
 
-        if(attribute==null){
-            throw new BusinessException(ErrorCode.NOT_LOGIN_ERROR);
+        // 清除 HttpSession 中的登录状态
+        if (session != null) {
+            session.removeAttribute(UserConstant.USER_LOGIN_STATE);
         }
 
-        request.getSession().removeAttribute(UserConstant.USER_LOGIN_STATE);
-
         return true;
-
     }
 
     @Override

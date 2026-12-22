@@ -63,7 +63,7 @@ public class SpaceUserAuthManger {
             if (userService.isAdmin(loginUser)) {
                 return ADMIN_PERMISSIONS;
             }
-            //fixme:这里可能画蛇添足
+
             List<String> cans=new ArrayList<>();
             cans.add(SpaceUserPermissionConstant.PICTURE_VIEW);
             cans.add(SpaceUserPermissionConstant.PICTURE_UPLOAD);

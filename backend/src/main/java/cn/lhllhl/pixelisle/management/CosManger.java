@@ -1,9 +1,11 @@
 package cn.lhllhl.pixelisle.management;
 
+import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.io.FileUtil;
 import cn.lhllhl.pixelisle.config.CosClientConfig;
 import com.qcloud.cos.COSClient;
 import com.qcloud.cos.model.*;
+import com.qcloud.cos.model.ciModel.persistence.CIObject;
 import com.qcloud.cos.model.ciModel.persistence.PicOperations;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -22,20 +24,6 @@ public class CosManger {
     @Autowired
     COSClient cosClient;
 
-    public PutObjectResult putObject(String key, File file) {
-        PutObjectRequest putObjectRequest = new PutObjectRequest(cosClientConfig.getBucket(), key, file);
-        return cosClient.putObject(putObjectRequest);
-    }
-    /**
-     * 下载对象
-     *
-     * @param key 唯一键
-     * @return COSObject（注意使用后需关闭流）
-     */
-    public COSObject getObject(String key) {
-        GetObjectRequest getObjectRequest = new GetObjectRequest(cosClientConfig.getBucket(), key);
-        return cosClient.getObject(getObjectRequest);
-    }
 
     /**
      * 根据对象键删除单独的图片对象
@@ -48,26 +36,6 @@ public class CosManger {
     }
 
 
-    /**
-     * 批量删除
-     * @param keys
-     * @return
-     */
-    public DeleteObjectsResult deleteObjectsBatch(List<String> keys){
-        DeleteObjectsRequest deleteObjectsRequest = new DeleteObjectsRequest(cosClientConfig.getBucket());
-
-        List<DeleteObjectsRequest.KeyVersion> keyList = new ArrayList<>();
-
-        for (String key : keys) {
-            DeleteObjectsRequest.KeyVersion keyVersion = new DeleteObjectsRequest.KeyVersion(key);
-            keyList.add(keyVersion);
-        }
-
-        DeleteObjectsResult deleteObjectsResult = cosClient.deleteObjects(deleteObjectsRequest);
-
-        return deleteObjectsResult;
-    }
-
 
     /**
      * 上传图片并对图片进行处理
@@ -78,7 +46,7 @@ public class CosManger {
      */
     public PutObjectResult putPictureObject(String key, File file) {
 
-        //fixme
+
         List<String> processedFileKeys = new ArrayList<>();
 
 
@@ -138,13 +106,16 @@ public class CosManger {
         //先进行处理
         PutObjectResult result = cosClient.putObject(putObjectRequest);
 
-        /// 在这里进行转化，删除原图，只留下压缩后的图片
+        List<CIObject> objectList = result.getCiUploadResult()
+                .getProcessResults()
+                .getObjectList();
 
-        //再删除原图
-        this.deleteObject(key);
+        // 存在处理结果才删除原图
+        if (CollUtil.isNotEmpty(objectList)) {
+            this.deleteObject(key);
+        }
 
 
-        //fixme
         // 步骤4：为处理后的压缩图/缩略图配置浏览器缓存（核心步骤）
         for (String processedKey : processedFileKeys) {
             setCosObjectCacheControl(cosClientConfig.getBucket(), processedKey, 2592000); // 缓存1月
@@ -155,7 +126,6 @@ public class CosManger {
     }
 
 
-    //fixme
     /**
      * 为COS对象设置浏览器缓存头（Cache-Control）
      * @param bucketName 存储桶名称

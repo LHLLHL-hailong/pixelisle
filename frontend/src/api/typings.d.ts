@@ -784,7 +784,6 @@ declare namespace API {
   }
 
   type ContactAdminRequest = {
-    spaceId?: number
     content?: string
   }
 

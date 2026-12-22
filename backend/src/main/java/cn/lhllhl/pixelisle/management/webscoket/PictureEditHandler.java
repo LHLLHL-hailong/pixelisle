@@ -32,6 +32,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class PictureEditHandler extends TextWebSocketHandler {
 
+    // 仅存于服务端的连接属性，不能从客户端消息读取。
+    private static final String EDIT_TOKEN = "pictureEditToken";
 
     // 保存所有连接的会话，key: pictureId, value: 用户会话集合
     private final Map<Long, Set<WebSocketSession>> pictureSessions = new ConcurrentHashMap<>();
@@ -57,8 +59,11 @@ public class PictureEditHandler extends TextWebSocketHandler {
         User user = (User)session.getAttributes().get("user");
         Long pictureId = (Long) session.getAttributes().get("pictureId");
 
-        pictureSessions.putIfAbsent(pictureId,ConcurrentHashMap.newKeySet());
-        pictureSessions.get(pictureId).add(session);
+        pictureSessions.compute(pictureId, (id, sessions) -> {
+            if (sessions == null) sessions = ConcurrentHashMap.newKeySet();
+            sessions.add(session);
+            return sessions;
+        });
 
         // ★ 阶段4：新用户同步 — 发送历史操作让新用户追上当前状态
         sendSyncData(session, pictureId);
@@ -140,105 +145,97 @@ public class PictureEditHandler extends TextWebSocketHandler {
     protected void handleTextMessage(WebSocketSession session, TextMessage message) throws Exception {
         // 将消息解析为 PictureEditMessage
         PictureEditRequestMessage pictureEditRequestMessage = JSONUtil.toBean(message.getPayload(), PictureEditRequestMessage.class);
-        String type = pictureEditRequestMessage.getType();
-        PictureEditMessageTypeEnum pictureEditMessageTypeEnum = PictureEditMessageTypeEnum.valueOf(type);
+        PictureEditMessageTypeEnum.valueOf(pictureEditRequestMessage.getType());
 
         // 从 Session 属性中获取公共参数
         Map<String, Object> attributes = session.getAttributes();
         User user = (User) attributes.get("user");
         Long pictureId = (Long) attributes.get("pictureId");
 
-        pictureEditEventProducer.publishEvent(pictureEditRequestMessage,session,user,pictureId);
-
-//        // 调用对应的消息处理方法
-//        switch (pictureEditMessageTypeEnum) {
-//            case ENTER_EDIT:
-//                handleEnterEditMessage(pictureEditRequestMessage, session, user, pictureId);
-//                break;
-//            case EDIT_ACTION:
-//                handleEditActionMessage(pictureEditRequestMessage, session, user, pictureId);
-//                break;
-//            case EXIT_EDIT:
-//                handleExitEditMessage(pictureEditRequestMessage, session, user, pictureId);
-//                break;
-//            default:
-//                PictureEditResponseMessage pictureEditResponseMessage = new PictureEditResponseMessage();
-//                pictureEditResponseMessage.setType(PictureEditMessageTypeEnum.ERROR.getValue());
-//                pictureEditResponseMessage.setMessage("消息类型错误");
-//                pictureEditResponseMessage.setUser(userService.getUserVO(user));
-//                session.sendMessage(new TextMessage(JSONUtil.toJsonStr(pictureEditResponseMessage)));
-//        }
+        pictureEditEventProducer.publishEvent(pictureEditRequestMessage, session, user, pictureId);
     }
 
-    public void handleEnterEditMessage(PictureEditRequestMessage pictureEditRequestMessage, WebSocketSession session, User user, Long pictureId) throws Exception {
-        // Redis 原子锁：没有用户正在编辑该图片，才能进入编辑
-        if (pictureEditStateService.acquireLock(pictureId, user.getId())) {
-            PictureEditResponseMessage pictureEditResponseMessage = new PictureEditResponseMessage();
-            pictureEditResponseMessage.setType(PictureEditMessageTypeEnum.ENTER_EDIT.getValue());
-            String message = String.format("%s开始编辑图片", user.getUserName());
-            pictureEditResponseMessage.setMessage(message);
-            pictureEditResponseMessage.setUser(userService.getUserVO(user));
-            broadcastToPicture(pictureId, pictureEditResponseMessage);
+    public String getEditToken(WebSocketSession session) {
+        return (String) session.getAttributes().get(EDIT_TOKEN);
+    }
+
+    public void handleEnterEditMessage(WebSocketSession session, User user, Long pictureId) throws Exception {
+        if (!session.isOpen()) return;
+        String current = getEditToken(session);
+        if (pictureEditStateService.isLockOwner(pictureId, current)) return;
+
+        String token = pictureEditStateService.acquireLock(pictureId, user.getId());
+        if (token == null) {
+            rejectEdit(session, "图片正在其他窗口中编辑");
+            return;
         }
+        session.getAttributes().put(EDIT_TOKEN, token);
+        PictureEditResponseMessage res = new PictureEditResponseMessage();
+        res.setType(PictureEditMessageTypeEnum.ENTER_EDIT.getValue());
+        res.setMessage(String.format("%s开始编辑图片", user.getUserName()));
+        res.setUser(userService.getUserVO(user));
+        broadcastToPicture(pictureId, res);
     }
 
+    /** 编辑权失效时只重置当前连接，避免影响新的持有者。 */
+    public void rejectEdit(WebSocketSession session, String message) throws Exception {
+        if (session.getAttributes().remove(EDIT_TOKEN) != null) {
+            PictureEditResponseMessage exit = new PictureEditResponseMessage();
+            exit.setType(PictureEditMessageTypeEnum.EXIT_EDIT.getValue());
+            sendToSession(session, exit);
+        }
+        PictureEditResponseMessage error = new PictureEditResponseMessage();
+        error.setType(PictureEditMessageTypeEnum.ERROR.getValue());
+        error.setMessage(message);
+        sendToSession(session, error);
+    }
 
-    public void handleEditActionMessage(PictureEditRequestMessage pictureEditRequestMessage, WebSocketSession session, User user, Long pictureId) throws Exception {
-        Long editingUserId = pictureEditStateService.getLockOwner(pictureId);
-        String editAction = pictureEditRequestMessage.getEditAction();
+    public void handleEditActionMessage(PictureEditRequestMessage req, WebSocketSession session,
+                                        User user, Long pictureId) throws Exception {
+        String editAction = req.getEditAction();
         PictureEditActionEnum actionEnum = PictureEditActionEnum.getEnumByValue(editAction);
         if (actionEnum == null) {
             return;
         }
-        // 确认是当前编辑者
-        if (editingUserId != null && editingUserId.equals(user.getId())) {
-            PictureEditResponseMessage pictureEditResponseMessage = new PictureEditResponseMessage();
-            pictureEditResponseMessage.setType(PictureEditMessageTypeEnum.EDIT_ACTION.getValue());
-            String message = String.format("%s执行%s", user.getUserName(), actionEnum.getText());
-            pictureEditResponseMessage.setMessage(message);
-            pictureEditResponseMessage.setEditAction(editAction);
-            pictureEditResponseMessage.setUser(userService.getUserVO(user));
-            // 广播给除了当前客户端之外的其他用户，否则会造成重复编辑
-            broadcastToPicture(pictureId, pictureEditResponseMessage, session);
-        }
+        PictureEditResponseMessage res = new PictureEditResponseMessage();
+        res.setType(PictureEditMessageTypeEnum.EDIT_ACTION.getValue());
+        res.setMessage(String.format("%s执行%s", user.getUserName(), actionEnum.getText()));
+        res.setEditAction(editAction);
+        res.setUser(userService.getUserVO(user));
+        broadcastToPicture(pictureId, res, session);
     }
 
 
-    public void handleExitEditMessage(PictureEditRequestMessage pictureEditRequestMessage, WebSocketSession session, User user, Long pictureId) throws Exception {
-        Long editingUserId = pictureEditStateService.getLockOwner(pictureId);
-        if (editingUserId != null && editingUserId.equals(user.getId())) {
-            // 移除 Redis 编辑锁
-            pictureEditStateService.releaseLock(pictureId);
-            // 构造响应，发送退出编辑的消息通知
-            PictureEditResponseMessage pictureEditResponseMessage = new PictureEditResponseMessage();
-            pictureEditResponseMessage.setType(PictureEditMessageTypeEnum.EXIT_EDIT.getValue());
-            String message = String.format("%s退出编辑图片", user.getUserName());
-            pictureEditResponseMessage.setMessage(message);
-            pictureEditResponseMessage.setUser(userService.getUserVO(user));
-            broadcastToPicture(pictureId, pictureEditResponseMessage);
+    public void handleExitEditMessage(WebSocketSession session, User user, Long pictureId) throws Exception {
+        String token = getEditToken(session);
+        if (token == null) return;
+        if (!pictureEditStateService.releaseLock(pictureId, token)) {
+            rejectEdit(session, "编辑权已失效，请重新进入编辑");
+            return;
         }
+        session.getAttributes().remove(EDIT_TOKEN);
+        PictureEditResponseMessage res = new PictureEditResponseMessage();
+        res.setType(PictureEditMessageTypeEnum.EXIT_EDIT.getValue());
+        res.setMessage(String.format("%s退出编辑图片", user.getUserName()));
+        res.setUser(userService.getUserVO(user));
+        broadcastToPicture(pictureId, res);
     }
-
-
 
     @Override
     public void afterConnectionClosed(WebSocketSession session, @NonNull CloseStatus status) throws Exception {
         Map<String, Object> attributes = session.getAttributes();
         Long pictureId = (Long) attributes.get("pictureId");
         User user = (User) attributes.get("user");
-        // 移除当前用户的编辑状态
-        handleExitEditMessage(null, session, user, pictureId);
+        // 前端发送 SAVE_IMAGE 后立即关闭，释放锁也要排在已收消息之后。
+        pictureEditEventProducer.publishDisconnect(session, user, pictureId);
+    }
 
-        // 删除会话
-        Set<WebSocketSession> sessionSet = pictureSessions.get(pictureId);
-        if (sessionSet != null) {
-            sessionSet.remove(session);
-
-            //最后一个人关闭连接的时候整个picture对应的session也会被删掉
-            if (sessionSet.isEmpty()) {
-                pictureSessions.remove(pictureId);
-            }
-        }
+    public void handleDisconnect(WebSocketSession session, User user, Long pictureId) throws Exception {
+        pictureSessions.computeIfPresent(pictureId, (id, sessions) -> {
+            sessions.remove(session);
+            return sessions.isEmpty() ? null : sessions;
+        });
+        handleExitEditMessage(session, user, pictureId);
 
         // 响应
         PictureEditResponseMessage pictureEditResponseMessage = new PictureEditResponseMessage();
@@ -280,7 +277,6 @@ public class PictureEditHandler extends TextWebSocketHandler {
                 }
             }
 
-            // ★ 快照已在 WorkHandler 中更新，此处不再写消息历史
         }
 
 
@@ -301,11 +297,8 @@ public class PictureEditHandler extends TextWebSocketHandler {
         broadcastToPicture(pictureId, pictureEditResponseMessage, null);
     }
 
-    /**
-     * 处理保存图片消息（阶段3实现）
-     */
-    public void handleSaveImageMessage(PictureEditRequestMessage req, WebSocketSession session,
-                                        User user, Long pictureId) throws Exception {
+    /** 持锁者完成 HTTP 上传后，通知同图的所有在线连接。 */
+    public void handleSaveImageMessage(PictureEditRequestMessage req, User user, Long pictureId) throws Exception {
         String pictureUrl = null;
         if (req.getParams() != null) {
             Object urlObj = req.getParams().get("pictureUrl");
@@ -320,8 +313,5 @@ public class PictureEditHandler extends TextWebSocketHandler {
         res.setPictureUrl(pictureUrl);
         res.setTimestamp(System.currentTimeMillis());
         broadcastToPicture(pictureId, res);
-
-        // ★ SAVE_COMPLETE 后清空快照（新图片重新开始）
-        pictureEditStateService.deleteSnapshot(pictureId);
     }
 }

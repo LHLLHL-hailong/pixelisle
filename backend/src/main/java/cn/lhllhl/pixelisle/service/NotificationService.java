@@ -26,9 +26,9 @@ public interface NotificationService extends IService<Notification> {
     void rejectInvitation(User receiver, Long notificationId);
 
     /**
-     * 联系管理员
+     * 联系系统管理员
      */
-    void contactAdmin(User sender, Long spaceId, String content);
+    void contactAdmin(User sender, String content);
 
     /**
      * 回复通知（CONTACT_ADMIN 类型的多轮交互）

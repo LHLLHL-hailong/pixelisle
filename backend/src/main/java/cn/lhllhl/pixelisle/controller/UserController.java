@@ -101,7 +101,7 @@ public class UserController {
 
 
     @ApiOperation("用户登出")
-@PostMapping("/logout")
+    @PostMapping("/logout")
     public BaseResponse<Boolean> userLogout(HttpServletRequest request) {
 
 
@@ -114,7 +114,7 @@ public class UserController {
     @ApiOperation("管理员测试添加用户")
     @AuthCheck(UserRoleEnum.ADMIN)
     BaseResponse<Long> addUser(@RequestBody UserAddRequest userAddRequest) {
-        String pass="123456";
+
         if(userAddRequest==null){
             throw  new BusinessException(ErrorCode.PARAMS_ERROR);
         }
